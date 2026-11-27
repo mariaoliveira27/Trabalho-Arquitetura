@@ -1,0 +1,69 @@
+@startuml Fluxo_Excecao
+skinparam defaultFontName SansSerif
+skinparam sequenceMessageAlign center
+skinparam maxMessageSize 160
+
+title Diagrama de Sequência 2: Exceção, Compensação (Saga) e Estorno
+
+autonumber
+
+actor "Cliente A" as ClienteA
+participant "ReservaService" as ReservaService
+participant "InventarioService" as InventarioService
+participant "PagamentoGateway" as PagamentoGateway
+queue "BrokerEventos" as BrokerEventos
+participant "HotelAdapter" as HotelAdapter
+participant "HotelParceiro" as HotelParceiro
+database "AuditoriaDB" as AuditoriaDB
+
+note over ClienteA, AuditoriaDB
+    Pré-condição: BLOQ-01 ativo, pagamento PAG-01 aprovado
+    e reserva RES-01 em AGUARDANDO_CONFIRMACAO_HOTEL.
+end note
+
+== 1. Tentativa e Rejeição pelo Hotel Parceiro ==
+
+BrokerEventos -> HotelAdapter : consumir("ReservaPagaEvent", RES-01)
+HotelAdapter -> HotelParceiro : POST /api/reservas (RES-01, CHAVE-HTL-01)
+
+alt Rejeição Explícita (Ex.: Vendido no balcão)
+    HotelParceiro --> HotelAdapter : 409 Conflict ("Sem disponibilidade")
+else Timeout após Retries
+    HotelParceiro --> HotelAdapter : 504 Gateway Timeout
+end
+
+HotelAdapter -> BrokerEventos : publicar("HotelRejeitouEvent", RES-01, motivo)
+
+== 2. Orquestração da Compensação (Padrão Saga) ==
+
+BrokerEventos -> ReservaService : consumir("HotelRejeitouEvent", RES-01)
+ReservaService -> AuditoriaDB : registrar(RES-01, "REJEITADA_HOTEL", motivo)
+
+group Ações Compensatórias Idempotentes
+    ReservaService -> PagamentoGateway : estornar(PAG-01, CHAVE-ESTORNO-01)
+    note right of PagamentoGateway
+        Chave de idempotência evita
+        estorno duplicado em retentativas
+    end note
+    PagamentoGateway --> ReservaService : 200 OK (ESTORNO-01)
+
+    ReservaService -> InventarioService : cancelarBloqueioESincronizar(BLOQ-01, disp=0)
+    note right of InventarioService
+        Libera BLOQ-01 e zera saldo local
+        até próxima sincronização
+    end note
+    InventarioService --> ReservaService : 200 OK (Estoque ajustado)
+end
+
+ReservaService -> AuditoriaDB : registrar(RES-01, "ESTORNADA", ESTORNO-01)
+
+== 3. Notificação e Conciliação ==
+
+ReservaService --> ClienteA : Push/E-mail: "Reserva rejeitada. Estorno (ESTORNO-01)."
+
+note over ReservaService, PagamentoGateway
+    Conciliação Periódica (RF5): Job verifica reservas em
+    REJEITADA_HOTEL para garantir ESTORNO-01 confirmado.
+end note
+
+@enduml

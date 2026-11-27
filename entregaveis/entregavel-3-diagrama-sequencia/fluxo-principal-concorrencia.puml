@@ -1,0 +1,84 @@
+@startuml Fluxo_Principal
+skinparam defaultFontName SansSerif
+skinparam sequenceMessageAlign center
+skinparam maxMessageSize 160
+
+title Diagrama de Sequência 1: Concorrência, Bloqueio TTL e Confirmação Tardia
+
+autonumber
+
+actor "Cliente A" as ClienteA
+actor "Cliente B" as ClienteB
+participant "APIGateway" as APIGateway
+participant "ReservaService" as ReservaService
+participant "InventarioService" as InventarioService
+participant "PagamentoGateway" as PagamentoGateway
+queue "BrokerEventos" as BrokerEventos
+participant "HotelAdapter" as HotelAdapter
+participant "HotelParceiro" as HotelParceiro
+database "AuditoriaDB" as AuditoriaDB
+
+== 1. Disputa pelo Último Quarto (Concorrência) ==
+
+par Requisições simultâneas (t = 0ms)
+    ClienteA -> APIGateway : POST /reservas (quartoId=101)
+    APIGateway -> ReservaService : criarReserva(ClienteA, 101)
+else
+    ClienteB -> APIGateway : POST /reservas (quartoId=101)
+    APIGateway -> ReservaService : criarReserva(ClienteB, 101)
+end
+
+group Controle Atômico (Lock / Versão)
+    ReservaService -> InventarioService : tentarBloquear(101, TTL=10m)
+    note right of InventarioService
+        UPDATE inventario
+        SET disponivel = disponivel - 1, versao = versao + 1
+        WHERE quarto_id = 101 AND disponivel > 0
+    end note
+    InventarioService --> ReservaService : 200 OK (BLOQ-01, expiraEm)
+
+    ReservaService -> InventarioService : tentarBloquear(101, TTL=10m)
+    InventarioService --> ReservaService : 409 Conflict (Sem estoque)
+end
+
+ReservaService --> APIGateway : 409 Conflict (Indisponível)
+APIGateway --> ClienteB : Erro: "Último quarto indisponível"
+
+ReservaService -> AuditoriaDB : registrar(RES-01, "BLOQUEADA_TTL")
+ReservaService --> APIGateway : 201 Created (RES-01, BLOQ-01)
+APIGateway --> ClienteA : Tela pagamento (Timer 10m)
+
+== 2. Pagamento Dentro do Prazo (TTL Válido) ==
+
+ClienteA -> APIGateway : POST /reservas/RES-01/pagar (CHAVE-PAG-01)
+APIGateway -> ReservaService : processarPagamento(RES-01, CHAVE-PAG-01)
+
+ReservaService -> InventarioService : validarBloqueio(BLOQ-01)
+InventarioService --> ReservaService : Bloqueio válido (TTL ativo)
+
+ReservaService -> PagamentoGateway : cobrar(valor, CHAVE-PAG-01)
+PagamentoGateway --> ReservaService : 200 OK (PAG-01, Aprovado)
+
+ReservaService -> AuditoriaDB : registrar(RES-01, "PAGAMENTO_APROVADO", PAG-01)
+
+== 3. Confirmação Tardia do Hotel (Assíncrono) ==
+
+ReservaService -> BrokerEventos : publicar("ReservaPagaEvent", RES-01)
+ReservaService -> AuditoriaDB : registrar(RES-01, "AGUARDANDO_CONFIRMACAO_HOTEL")
+ReservaService --> APIGateway : 202 Accepted (Aguardando hotel)
+APIGateway --> ClienteA : "Pagamento aprovado! Aguardando hotel."
+
+BrokerEventos -> HotelAdapter : consumir("ReservaPagaEvent", RES-01)
+HotelAdapter -> HotelParceiro : POST /api/reservas (RES-01, CHAVE-HTL-01)
+
+... Confirmação Tardia (segundos ou minutos depois) ...
+
+HotelParceiro --> HotelAdapter : Webhook: 200 OK (HOTEL-555)
+HotelAdapter -> BrokerEventos : publicar("HotelConfirmouEvent", RES-01, HOTEL-555)
+
+BrokerEventos -> ReservaService : consumir("HotelConfirmouEvent", RES-01)
+ReservaService -> InventarioService : efetivarBaixa(BLOQ-01)
+ReservaService -> AuditoriaDB : registrar(RES-01, "CONFIRMADA", HOTEL-555)
+ReservaService --> ClienteA : Push/E-mail: "Confirmada! (HOTEL-555)"
+
+@enduml
